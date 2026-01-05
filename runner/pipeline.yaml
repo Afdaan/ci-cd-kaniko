@@ -1,0 +1,218 @@
+// Auto-generated Jenkins pipeline template for service deployment
+pipeline {
+
+  parameters {
+    string(
+      name: 'BRANCH_OR_TAG',
+      defaultValue: 'master',
+      description: 'Branch or tag to deploy (e.g. master, v1.2.3, hotfix)'
+    )
+  }
+
+  environment {
+    GIT_URL               = 'params.SERVICE_REPO_URL'
+    DEVOPS_REPO_URL       = 'params.DEVOPS_REPO_URL'
+    DEVOPS_BRANCH         = 'params.DEVOPS_BRANCH'
+    REPO                  = "/home/${USER}/workspace"
+
+    ENV                   = 'params.ENV'
+    USER                  = 'params.KUBE_USER'
+    SERVICE               = 'params.SERVICE'
+    IMAGE_PREFIX          = 'params.ENV_SHORT_NAME'
+    IMAGE_NAME            = ''
+
+    DOCKER_PATH           = 'params.DOCKER_PATH'
+
+    REGISTRY_CREDENTIAL_ID    = 'registry-cred'
+    KUBE_SERVER_CREDENTIAL_ID = 'kube-server'
+    KUBE_PORT_CREDENTIAL_ID   = 'kube-port'
+  }
+
+  agent {
+    kubernetes {
+      cloud 'kubernetes'
+      defaultContainer 'jnlp'
+      yaml """
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    component: ci
+spec:
+  securityContext:
+    runAsUser: 0
+    runAsGroup: 0
+  imagePullSecrets:
+    - name: registry-cred
+  containers:
+    - name: kaniko
+      image: registry.example.com/tools/kaniko:v1.24.0-debug
+      imagePullPolicy: IfNotPresent
+      tty: true
+      command: ["/busybox/cat"]
+      env:
+        - name: GODEBUG
+          value: "http2client=0"
+      volumeMounts:
+        - name: docker-config
+          mountPath: /kaniko/.docker
+        - name: jenkins-ssh
+          mountPath: /root/ssh
+      resources:
+        requests:
+          cpu: "1"
+          memory: "2Gi"
+        limits:
+          cpu: "2"
+          memory: "6Gi"
+
+    - name: alpine
+      image: alpine:latest
+      tty: true
+      command: ["cat"]
+      volumeMounts:
+        - name: jenkins-ssh
+          mountPath: /root/.ssh
+
+  volumes:
+    - name: jenkins-ssh
+      persistentVolumeClaim:
+        claimName: jenkins-ssh-pvc
+    - name: docker-config
+      projected:
+        sources:
+          - secret:
+              name: registry-cred
+              items:
+                - key: .dockerconfigjson
+                  path: config.json
+"""
+    }
+  }
+
+  stages {
+
+    stage('Update Docker Tag on Kubernetes') {
+      steps {
+        container('alpine') {
+          script {
+            withGlobalCreds {
+              def newTag = sh(
+                script: """
+                  ssh -p ${KUBE_PORT} -o StrictHostKeyChecking=no ${USER}@${KUBE_SERVER} '
+                  cd ${REPO} &&
+                  if [ -f ${ENV}/${SERVICE}/${SERVICE}-deployment.yaml ]; then
+                    perl -pi -e "s/${IMAGE_PREFIX}-${SERVICE}:\\K\\d+/(\\$&+1)/e" ${ENV}/${SERVICE}/${SERVICE}-deployment.yaml
+                    grep -o "${IMAGE_PREFIX}-${SERVICE}:[0-9]\\+" ${ENV}/${SERVICE}/${SERVICE}-deployment.yaml | grep -o "[0-9]\\+" | head -1
+                  else
+                    echo "1"
+                  fi'
+                """,
+                returnStdout: true
+              ).trim()
+
+              env.NEW_TAG = newTag
+              env.IMAGE_NAME = "registry.example.com/${IMAGE_PREFIX}-${SERVICE}:${newTag}"
+              currentBuild.description = "Building: ${env.IMAGE_NAME}"
+            }
+          }
+        }
+      }
+    }
+
+    stage('Checkout Repo') {
+      steps {
+        checkout scmGit(
+          branches: [[name: "${BRANCH_OR_TAG}"]],
+          userRemoteConfigs: [[
+            credentialsId: 'git-credentials',
+            url: "${GIT_URL}"
+          ]]
+        )
+        script {
+          env.GIT_COMMIT = sh(script: "git rev-parse HEAD", returnStdout: true).trim()
+        }
+      }
+    }
+
+    stage('Build Docker Image (Kaniko)') {
+      steps {
+        container('kaniko') {
+          withCredentials([
+            string(credentialsId: 'vault-token', variable: 'VAULT_TOKEN'),
+            string(credentialsId: 'vault-addr', variable: 'VAULT_ADDR')
+          ]) {
+            sh '''
+              set -e
+              /kaniko/executor \
+                --insecure \
+                --build-arg ENV="$IMAGE_PREFIX" \
+                --build-arg VAULT_ADDR="$VAULT_ADDR" \
+                --build-arg VAULT_TOKEN="$VAULT_TOKEN" \
+                --build-arg SSH_PRIVATE_KEY="$(cat /root/ssh/id_rsa)" \
+                --dockerfile "$DOCKER_PATH" \
+                --destination "$IMAGE_NAME" \
+                --context "$(pwd)" \
+                --verbosity=info
+            '''
+          }
+        }
+      }
+    }
+
+    stage('Deploy to Kubernetes') {
+      steps {
+        container('alpine') {
+          withGlobalCreds {
+            sh """
+              ssh -p ${KUBE_PORT} -o StrictHostKeyChecking=no ${USER}@${KUBE_SERVER} '
+              cd ${REPO} &&
+              kubectl apply -f ${ENV}/${SERVICE}/${SERVICE}-deployment.yaml &&
+              kubectl apply -f ${ENV}/${SERVICE}/${SERVICE}-external-secret.yaml || true &&
+              kubectl apply -f ${ENV}/${SERVICE}/${SERVICE}-hpa.yaml || true'
+            """
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      slackSend(
+        channel: '#ci-notification',
+        color: 'good',
+        message: """
+*Service:* ${SERVICE}
+*Image:* ${IMAGE_NAME}
+*Branch:* ${BRANCH_OR_TAG}
+*Commit:* ${GIT_COMMIT}
+*Deploy:* Success (${ENV})
+"""
+      )
+    }
+
+    failure {
+      slackSend(
+        channel: '#ci-notification',
+        color: 'danger',
+        message: """
+*Service:* ${SERVICE}
+*Deploy:* FAILED (${ENV})
+*Build:* #${BUILD_NUMBER}
+"""
+      )
+    }
+  }
+}
+
+def withGlobalCreds(closure) {
+  withCredentials([
+    string(credentialsId: env.REGISTRY_CREDENTIAL_ID, variable: 'REGISTRY'),
+    string(credentialsId: env.KUBE_SERVER_CREDENTIAL_ID, variable: 'KUBE_SERVER'),
+    string(credentialsId: env.KUBE_PORT_CREDENTIAL_ID, variable: 'KUBE_PORT')
+  ]) {
+    closure()
+  }
+}
+
